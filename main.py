@@ -179,6 +179,34 @@ def equity(state):
     return total
 
 
+def reserve_band(curve):
+    """Classify a curve by real reserves: thin, sweet, or nearly done.
+
+    The sweet band is where a dip is both tradeable and still has room
+    to run; thin curves slip too much on exit and nearly-done curves
+    have already paid their move to earlier buyers.
+    """
+    reserves = curve.real_quote_reserves
+    if reserves < MIN_REAL_RESERVES:
+        return "thin"
+    if reserves > MAX_REAL_RESERVES:
+        return "done"
+    return "sweet"
+
+
+def signal_strength(mom, recent_share, buyers):
+    """Blend dip depth, fresh dominance and breadth into one number.
+
+    Depth alone rewards catching a falling knife; dominance alone
+    rewards chasing. The blend keeps either extreme from sizing a
+    trade on its own, and breadth caps how much one wallet matters.
+    """
+    depth = min(-mom, 0.20)
+    dominance = max(0.0, recent_share - MIN_RECENT_BUY_SHARE)
+    breadth = min(buyers, 20) / 100.0
+    return 0.7 + depth + dominance + breadth
+
+
 def pending_mints(state, side):
     return {p.order["mint"] for p in state.pending.values()
             if p.order["side"] == side}
@@ -236,8 +264,7 @@ def entry_candidates(state, slot, touched):
         curve = state.curves.get(mint)
         if curve is None or curve.complete:
             continue
-        if not (MIN_REAL_RESERVES <= curve.real_quote_reserves
-                <= MAX_REAL_RESERVES):
+        if reserve_band(curve) != "sweet":
             continue
         if curve.created_slot is not None \
                 and slot - curve.created_slot < MIN_AGE_SLOTS:
@@ -265,7 +292,7 @@ def entry_candidates(state, slot, touched):
         # cannot outrank a broad recovery.
         score = (recent_share + buy_share
                  + min(buyers, 20) / 40.0 + min(-mom, 0.20))
-        scored.append((score, mint, mom, recent_share))
+        scored.append((score, mint, mom, recent_share, buyers))
     scored.sort(key=lambda item: (-item[0], item[1]))
     return scored
 
@@ -286,11 +313,12 @@ def on_batch(state, batch):
 
     slots_free = caps["max_open_positions"] - state.committed_position_count()
     free = state.free_cash_lamports() - tx * len(orders)
-    for _score, mint, mom, recent_share in entry_candidates(state, slot, touched):
+    for _score, mint, mom, recent_share, buyers in entry_candidates(
+            state, slot, touched):
         if slots_free <= 0 or len(orders) >= budget:
             break
         cap = state.max_buy_lamports(mint)
-        strength = 0.7 + min(-mom, 0.20) + (recent_share - MIN_RECENT_BUY_SHARE)
+        strength = signal_strength(mom, recent_share, buyers)
         amount = min(cap, int(BASE_STAKE * stake_scale * strength))
         if amount < MIN_STAKE or free < amount + tx:
             continue
